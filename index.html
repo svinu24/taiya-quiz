@@ -1,5 +1,11 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#FFEFFC">
 <title>Drawn to Scale</title>
-<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="description" content="A hundred little drawings of you.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Shrikhand&family=Fraunces:ital,opsz,wght,SOFT@0,9..144,400..700,0..100;1,9..144,400..700,0..100&family=DM+Sans:opsz,wght@9..40,400..700&family=Space+Mono:wght@400;700&display=swap">
@@ -39,6 +45,9 @@
 }
 
 * { box-sizing: border-box; }
+:root { padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+body { margin: 0; }
+img { max-width: 100%; }
 [hidden] { display: none !important; }
 html, body { min-height: 100%; }
 body {
@@ -274,6 +283,8 @@ footer.foot { max-width: 780px; margin: 26px auto 0; display: flex; justify-cont
 .spin { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--fuchsia); border-radius: 50%; animation: sp .8s linear infinite; vertical-align: -2px; }
 @keyframes sp { to { transform: rotate(360deg); } }
 </style>
+</head>
+<body>
 
 <div class="wrap">
   <header class="top">
@@ -285,7 +296,6 @@ footer.foot { max-width: 780px; margin: 26px auto 0; display: flex; justify-cont
     <div class="head-actions">
       <span class="mono save-state" id="saveState" aria-live="polite"></span>
       <button class="chip-btn" id="indexBtn" hidden>Index</button>
-      <button class="chip-btn" id="answersBtn" hidden>Answers</button>
     </div>
   </header>
 
@@ -483,39 +493,66 @@ const ICON = {
 };
 function iconSpan(name) { const s = h("span", { "aria-hidden": "true", style: "display:inline-flex" }); s.innerHTML = ICON[name]; return s; }
 
-/* ---------------- Platform ---------------- */
-let db = null, user = null, assets = null, dict = null, isOwner = false;
-const ready = (async () => {
-  if (!window.claude || !window.claude.use) return;
-  const get = n => window.claude.use(n).catch(() => null);
-  [db, user, assets, dict] = await Promise.all([get("db"), get("user"), get("assets"), get("dictation")]);
-  if (user) { try { isOwner = !!(await user.isOwner()); } catch {} }
-  $("#answersBtn").hidden = !isOwner;
-})();
+/* ---------------- Answer storage (Google Sheet via Apps Script) ---------------- */
+// Paste your Apps Script web app URL here (it ends in /exec).
+const API_URL = "PASTE_YOUR_WEB_APP_URL_HERE";
+const apiReady = /^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/.test(API_URL);
+async function apiGet(params) {
+  const r = await fetch(API_URL + "?" + new URLSearchParams(params));
+  if (!r.ok) throw { code: "http" };
+  const j = await r.json();
+  if (!j.ok) throw { code: j.error || "server" };
+  return j;
+}
+async function apiPost(body) {
+  // text/plain keeps this a "simple" request, so the browser skips the CORS preflight Apps Script can't answer
+  const r = await fetch(API_URL, { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify(body) });
+  if (!r.ok) throw { code: "http" };
+  const j = await r.json();
+  if (!j.ok) throw { code: j.error || "server" };
+  return j;
+}
+const localMedia = {}; // asset id -> object URL, so a memo just recorded can play back this visit
 
 /* ---------------- State ---------------- */
-let ref = null, D = null, pos = 0, view = "login";
+let userKey = null, D = null, pos = 0, view = "login";
 let pending = null, flushing = false;
 const saveState = $("#saveState");
 function setSave(txt, err) { saveState.textContent = txt; saveState.classList.toggle("err", !!err); }
 function persist(patch) { pending = merge(pending || {}, patch); if (!flushing) flush(); }
+function toPayload(p) {
+  const state = {}, answers = {}, media = {};
+  if (Array.isArray(p.order)) state.order = p.order;
+  if (typeof p.pos === "number") state.pos = p.pos;
+  if (p.eggs) state.eggs = p.eggs;
+  for (const [qid, a] of Object.entries(p.answers || {})) {
+    if ("text" in a) answers[qid] = { text: a.text, question: QMAP[qid].text };
+    if (Array.isArray(a.media)) media[qid] = a.media;
+  }
+  if (Object.keys(media).length) state.media = media;
+  return { action: "save", name: userKey, state, answers };
+}
 async function flush() {
   flushing = true; setSave("Saving…");
   while (pending) {
-    const p = { ...pending, updatedAt: Date.now() }; pending = null;
-    try { await ref.update(p); }
+    const p = pending; pending = null;
+    try { await apiPost(toPayload(p)); }
     catch (e) {
-      if (e && e.code === "unavailable") {
-        await sleep(700 + Math.random() * 900);
-        try { await ref.update(p); continue; } catch (e2) { e = e2; }
-      }
+      await sleep(900 + Math.random() * 900);
+      try { await apiPost(toPayload(p)); continue; } catch {}
       pending = merge(p, pending || {});
-      setSave(e && e.code === "invalid_argument" ? "Can't save: no edit access" : "Not saved yet", true);
-      flushing = false; return;
+      setSave("Not saved yet", true);
+      flushing = false;
+      setTimeout(() => { if (pending && !flushing) flush(); }, 8000);
+      return;
     }
   }
   flushing = false; setSave("Saved ✓");
 }
+window.addEventListener("pagehide", () => {
+  if (!pending || !userKey) return;
+  try { navigator.sendBeacon(API_URL, new Blob([JSON.stringify(toPayload(pending))], { type: "text/plain;charset=utf-8" })); pending = null; } catch {}
+});
 const answered = () => D ? QUESTIONS.filter(q => (D.answers[q.id]?.text || "").trim()).length : 0;
 function updateRuler() {
   const n = answered();
@@ -585,28 +622,24 @@ async function login(raw) {
   const name = raw.trim().replace(/\s+/g, " ").toLowerCase();
   if (!name) return "Type your name first.";
   const key = name.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "guest";
-  await ready;
-  if (!db) return "Answers can't be saved in this view. Open the link while signed in to Claude, from the invite he sent you.";
-  ref = db.doc("quiz/" + key);
-  let snap;
-  try { snap = await withTimeout(ref.get(), 12000); }
+  if (!apiReady) return "This quiz isn't connected to its answer sheet yet.";
+  let res;
+  try { res = await withTimeout(apiGet({ action: "load", name: key }), 20000); }
   catch (e) { return "Couldn't reach the saved answers. Check your connection and try again."; }
-  if (snap.exists) {
-    D = JSON.parse(JSON.stringify(snap.data()));
-    D.answers = D.answers || {}; D.eggs = D.eggs || {};
+  userKey = key;
+  if (res.exists) {
+    const st = res.state || {};
+    D = { name, order: st.order, pos: st.pos | 0, eggs: st.eggs || {}, answers: {} };
+    for (const [qid, text] of Object.entries(res.answers || {})) if (QMAP[qid]) D.answers[qid] = { text };
+    for (const [qid, list] of Object.entries(st.media || {})) if (QMAP[qid]) D.answers[qid] = { ...(D.answers[qid] || { text: "" }), media: list };
     if (!Array.isArray(D.order) || D.order.length !== TOTAL || D.order.some(id => !QMAP[id])) {
       D.order = makeOrder(); persist({ order: D.order });
     }
-    pos = Math.min(Math.max(D.pos | 0, 0), TOTAL - 1);
+    pos = Math.min(Math.max(D.pos, 0), TOTAL - 1);
   } else {
-    D = { name, order: makeOrder(), pos: 0, answers: {}, eggs: {}, startedAt: Date.now(), updatedAt: Date.now() };
-    try { await ref.set(D); }
-    catch (e) {
-      D = null;
-      return e && e.code === "invalid_argument"
-        ? "This link is view-only for you, so answers can't be saved. Ask him to share it with you as an Editor."
-        : "Couldn't save your sign-in. Check your connection and try again.";
-    }
+    D = { name, order: makeOrder(), pos: 0, answers: {}, eggs: {} };
+    try { await apiPost(toPayload({ order: D.order, pos: 0 })); }
+    catch (e) { D = null; userKey = null; return "Couldn't save your sign-in. Check your connection and try again."; }
     pos = 0;
   }
   lsSet("dts:name", name);
@@ -637,7 +670,7 @@ function renderWelcome(note) {
       h("div", {}, h("b", {}, EGG_KEYS.length), h("span", {}, "hidden notes from me"))),
     h("div", { class: "row" },
       h("button", { class: "btn primary", onclick: () => renderQuiz() }, first ? "Start sheet 1" : (done ? "Review answers" : "Continue at " + (pos + 1) + " / " + TOTAL)),
-      h("button", { class: "linkish", onclick: () => { lsSet("dts:name", null); D = null; ref = null; setSave(""); renderLogin(); updateRuler(); } }, "Not " + D.name + "? Switch name"))
+      h("button", { class: "linkish", onclick: () => { lsSet("dts:name", null); D = null; userKey = null; setSave(""); renderLogin(); updateRuler(); } }, "Not " + D.name + "? Switch name"))
   )));
   const hr = new Date().getHours();
   if (hr >= 23 || hr < 4) setTimeout(() => egg("night"), 1200);
@@ -677,10 +710,11 @@ function renderQuiz() {
   function renderMedia() {
     const list = (D.answers[qid]?.media) || [];
     mediaList.replaceChildren(...list.map((m, i) => {
-      const src = "/_blob/" + m.id;
-      const body = m.kind === "image" ? h("img", { src, alt: "Your photo" })
-        : m.kind === "video" ? h("video", { src, controls: true, playsinline: true, preload: "metadata" })
-        : h("audio", { src, controls: true, preload: "metadata" });
+      const local = localMedia[m.id];
+      let body;
+      if (m.kind === "image") body = h("img", { src: local || "https://drive.google.com/thumbnail?id=" + encodeURIComponent(m.id) + "&sz=w800", alt: "Your photo" });
+      else if (local) body = m.kind === "video" ? h("video", { src: local, controls: true, playsinline: true, preload: "metadata" }) : h("audio", { src: local, controls: true, preload: "metadata" });
+      else body = h("div", { class: "mono", style: "padding:10px 14px" }, iconSpan("mic"), (m.kind === "video" ? " Video" : " Voice memo") + " saved ✓");
       return h("div", { class: "media" }, body,
         h("button", { class: "x", "aria-label": "Remove", onclick: () => {
           const next = list.filter((_, j) => j !== i);
@@ -692,21 +726,22 @@ function renderQuiz() {
 
   async function addFiles(files) {
     if (!files || !files.length) return;
-    if (!assets) { hint.textContent = "Photos and memos can't be uploaded in this view. Ask him to share the quiz with you as an Editor."; return; }
     for (const f of files) {
       const temp = h("div", { class: "media uploading mono" }, h("span", { class: "spin" }), " Uploading…");
       mediaList.append(temp);
       try {
         const ft = (f.type || "").toLowerCase(); const fn = (f.name || "").toLowerCase();
-        let kind = ft.startsWith("image/") || /\.(heic|heif|jpe?g|png|gif|webp)$/.test(fn) ? "image"
+        const kind = ft.startsWith("image/") || /\.(heic|heif|jpe?g|png|gif|webp)$/.test(fn) ? "image"
           : ft.startsWith("video/") || /\.(mov|mp4|webm)$/.test(fn) ? "video"
           : ft.startsWith("audio/") || /\.(m4a|mp3|aac|wav|ogg|opus|caf)$/.test(fn) ? "audio" : null;
         if (!kind) throw { code: "unsupported_type" };
-        let blob = f, type;
-        if (kind === "image") { blob = await toJpeg(f); type = "image/jpeg"; }
-        else type = /webm|ogg|opus/.test(ft + fn) ? "video/webm" : "video/mp4";
-        const r = await assets.upload(blob, { type });
-        const list = [...((D.answers[qid]?.media) || []), { id: r.id, kind, at: Date.now() }];
+        let blob = f, type = ft || "application/octet-stream", filename = f.name || (kind + "-" + Date.now());
+        if (kind === "image") { blob = await toJpeg(f); type = "image/jpeg"; filename = filename.replace(/\.\w+$/, "") + ".jpg"; }
+        if (blob.size > 25 * 1024 * 1024) throw { code: "too_large" };
+        const data = await toBase64(blob);
+        const r = await apiPost({ action: "upload", name: userKey, qid, question: q.text, kind, mimeType: type, filename, data });
+        try { localMedia[r.id] = URL.createObjectURL(blob); } catch {}
+        const list = [...((D.answers[qid]?.media) || []), { id: r.id, kind }];
         D.answers[qid] = { ...(D.answers[qid] || {}), media: list };
         persist({ answers: { [qid]: { media: list } } });
         hint.textContent = "";
@@ -725,20 +760,6 @@ function renderQuiz() {
   const attach = h("div", { class: "attach-row" },
     h("span", { class: "attach-btn" }, iconSpan("photo"), "Photo", photoIn),
     h("span", { class: "attach-btn" }, iconSpan("mic"), "Voice memo", memoIn));
-
-  if (dict) {
-    let base = "", live = false;
-    const dbtn = h("button", { class: "attach-btn", type: "button" }, iconSpan("type"), "Dictate");
-    dbtn.addEventListener("click", () => {
-      if (live) { dict.stop().catch(() => {}); return; }
-      base = ta.value;
-      dict.start().catch(e => { if (e && e.code === "not_granted") dbtn.remove(); });
-    });
-    dict.onPartial(({ text }) => { if (live) ta.value = (base ? base + " " : "") + text; });
-    dict.onFinal(({ text }) => { if (!live) return; base = (base ? base + " " : "") + text; ta.value = base; ta.dispatchEvent(new Event("input")); });
-    dict.onState(({ state }) => { live = state === "listening"; dbtn.classList.toggle("live", live); dbtn.lastChild.textContent = live ? "Stop" : "Dictate"; });
-    attach.append(dbtn);
-  }
 
   function goNext() {
     if (!ta.value.trim()) { hint.textContent = "Type an answer first. A photo or memo can go along with it."; ta.focus(); return; }
@@ -775,12 +796,15 @@ function renderQuiz() {
 
 function uploadError(e) {
   const c = e && e.code;
-  if (c === "too_large") return "That file is over 20 MB. Try a shorter memo or a smaller photo.";
+  if (c === "too_large") return "That file is over 25 MB. Try a shorter memo or a smaller photo.";
   if (c === "unsupported_type") return "That file type can't be attached. Photos, voice memos and short videos work.";
   if (c === "decode") return "Couldn't read that photo. Try a screenshot of it instead.";
   if (c === "rate_limited") return "Too many uploads at once. Wait a moment and try again.";
   if (c === "quota_or_state") return "Storage for this quiz is full.";
   return "Upload didn't go through. Check your connection and try again.";
+}
+function toBase64(blob) {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1] || ""); r.onerror = () => rej({ code: "read" }); r.readAsDataURL(blob); });
 }
 async function toJpeg(file) {
   let src, w, hgt;
@@ -828,71 +852,6 @@ function openIndex() {
 $("#indexBtn").addEventListener("click", openIndex);
 document.addEventListener("keydown", e => { if (e.key === "Escape") { const o = document.querySelector(".overlay"); if (o) o.remove(); } });
 
-/* ---------------- Answers (owner only) ---------------- */
-let unsubAnswers = null, answerDocs = [], selected = null, confirmDel = false;
-function renderAnswers() {
-  if (!isOwner || !db) return;
-  show("answers");
-  if (!unsubAnswers) {
-    const loading = setTimeout(() => { if (view === "answers" && !answerDocs.length) drawAnswers("Can't reach saved answers yet."); }, 10000);
-    unsubAnswers = db.collection("quiz").onSnapshot(snap => {
-      clearTimeout(loading);
-      answerDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      if (view === "answers") drawAnswers();
-    }, () => { clearTimeout(loading); unsubAnswers = null; if (view === "answers") drawAnswers("Couldn't load answers."); });
-  }
-  drawAnswers();
-}
-function drawAnswers(msg) {
-  if (!selected || !answerDocs.find(d => d.id === selected)) selected = answerDocs.find(d => d.id === "taiya")?.id || answerDocs[0]?.id || null;
-  const cur = answerDocs.find(d => d.id === selected);
-  const kids = [
-    h("div", { class: "sheet-top mono" }, h("span", { class: "sec" }, "Owner's set · Answers"), h("span", {}, "Only you see this")),
-    h("h1", { class: "cover-title", style: "font-size:clamp(36px,8vw,60px)" }, "what she ", h("em", {}, "said.")),
-  ];
-  if (msg) kids.push(h("p", { class: "hint" }, msg));
-  if (!answerDocs.length) {
-    kids.push(h("p", { class: "lede" }, "No answers yet. When someone signs in with their name and starts answering, their sheets show up here live."));
-  } else {
-    kids.push(h("div", { class: "people" }, answerDocs.map(d => {
-      const n = QUESTIONS.filter(q => (d.answers?.[q.id]?.text || "").trim()).length;
-      return h("button", { class: "chip-btn" + (d.id === selected ? " on" : ""), onclick: () => { selected = d.id; confirmDel = false; drawAnswers(); } }, (d.name || d.id) + " · " + n + "/" + TOTAL);
-    })));
-    if (cur) {
-      const found = EGG_KEYS.filter(k => cur.eggs?.[k]).length;
-      const last = cur.updatedAt ? new Date(cur.updatedAt).toLocaleString() : "—";
-      kids.push(h("p", { class: "mono", style: "color:var(--muted);margin:0" }, `Last saved ${last} · ${found}/${EGG_KEYS.length} hidden notes found`));
-      for (const s of SECTIONS) {
-        const sec = h("div", { class: "ans-sec" }, h("h4", { class: "mono" }, s.code + " · " + s.name));
-        for (const q of QUESTIONS.filter(q => q.sec === s)) {
-          const a = cur.answers?.[q.id] || {};
-          const text = (a.text || "").trim();
-          const media = (a.media || []).map(m => {
-            const src = "/_blob/" + m.id;
-            return h("div", { class: "media" }, m.kind === "image" ? h("img", { src, alt: "Photo answer" })
-              : m.kind === "video" ? h("video", { src, controls: true, playsinline: true, preload: "metadata" })
-              : h("audio", { src, controls: true, preload: "metadata" }));
-          });
-          sec.append(h("div", { class: "ans" },
-            h("div", { class: "mono", style: "color:var(--muted)" }, q.dwg),
-            questionNode(q.text, "div", "aq"),
-            h("div", { class: "at" + (text ? "" : " none") }, text || "Not answered yet"),
-            media.length ? h("div", { class: "media-list" }, media) : null));
-        }
-        kids.push(sec);
-      }
-      kids.push(h("div", { class: "row", style: "margin-top:10px" }, confirmDel
-        ? [h("span", {}, "Delete all of " + (cur.name || cur.id) + "'s answers? This can't be undone."),
-           h("button", { class: "btn danger", onclick: async () => { confirmDel = false; try { await db.doc("quiz/" + cur.id).delete(); } catch { drawAnswers("Couldn't delete. Try again."); } } }, "Delete"),
-           h("button", { class: "btn ghost", onclick: () => { confirmDel = false; drawAnswers(); } }, "Keep")]
-        : h("button", { class: "linkish", onclick: () => { confirmDel = true; drawAnswers(); } }, "Delete this response (e.g. a test run)")));
-    }
-  }
-  kids.push(h("div", { class: "row" }, h("button", { class: "btn", onclick: () => D ? renderWelcome() : renderLogin() }, "← Back to the quiz")));
-  app.replaceChildren(h("section", { class: "sheet" }, h("div", { class: "stripes", "aria-hidden": "true" }, h("i"), h("i"), h("i")), h("div", { class: "sheet-inner" }, kids)));
-}
-$("#answersBtn").addEventListener("click", renderAnswers);
-
 /* ---------------- Little hidden things ---------------- */
 let taps = 0, tapTimer = null;
 $("#mark").addEventListener("click", () => {
@@ -903,8 +862,8 @@ $("#mark").addEventListener("click", () => {
 /* ---------------- Boot ---------------- */
 renderLogin();
 const remembered = lsGet("dts:name");
-if (remembered) {
-  ready.then(() => { if (db && view === "login" && !D) login(remembered).then(m => { if (m && view === "login") renderLogin(); }); });
-}
+if (remembered && apiReady) login(remembered).then(m => { if (m && view === "login") renderLogin(); });
 })();
 </script>
+</body>
+</html>
